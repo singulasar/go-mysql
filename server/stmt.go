@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/binary"
+	stderrors "errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -48,6 +49,11 @@ func (s *Stmt) Rest(params int, columns int, context any) {
 func (s *Stmt) ResetParams() {
 	s.Args = make([]any, s.Params)
 	s.longData = make([]bool, s.Params)
+}
+
+// cursorsEnabled reports whether cursors are enabled; true without a Server.
+func (c *Conn) cursorsEnabled() bool {
+	return c.serverConf == nil || c.serverConf.CursorsEnabled()
 }
 
 func (c *Conn) writePrepare(s *Stmt) error {
@@ -209,8 +215,8 @@ func (c *Conn) handleStmtExecute(data []byte) (any, error) {
 
 	s.ResetParams()
 
-	// A streaming result can't be buffered, so it keeps being sent inline.
-	if flag&mysql.CURSOR_TYPE_READ_ONLY == 0 || r == nil || !r.HasResultset() || r.IsStreaming() {
+	// Streaming results, and all results when cursors are disabled, go inline.
+	if flag&mysql.CURSOR_TYPE_READ_ONLY == 0 || !c.cursorsEnabled() || r == nil || !r.HasResultset() || r.IsStreaming() {
 		return r, nil
 	}
 
@@ -485,6 +491,24 @@ func (c *Conn) handleStmtClose(data []byte) error {
 	delete(c.stmts, id)
 
 	return nil
+}
+
+// ResetStmts deallocates every prepared statement on the connection, calling
+// HandleStmtClose for each, as MySQL does on COM_RESET_CONNECTION and
+// COM_CHANGE_USER. A handler that implements COM_RESET_CONNECTION through
+// HandleOtherCommand calls it so that statement IDs the client no longer
+// holds stop resolving. Every statement is removed even if HandleStmtClose
+// fails; the errors are joined.
+func (c *Conn) ResetStmts() error {
+	var errs []error
+	for id, st := range c.stmts {
+		if err := c.h.HandleStmtClose(st.Context); err != nil {
+			errs = append(errs, err)
+		}
+		c.resetCursor(st)
+		delete(c.stmts, id)
+	}
+	return stderrors.Join(errs...)
 }
 
 func (s *Stmt) isLongData(i int) bool {

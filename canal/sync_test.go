@@ -1,10 +1,15 @@
 package canal
 
 import (
+	"errors"
+	"log/slog"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/stretchr/testify/require"
 
+	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
 )
 
@@ -59,6 +64,132 @@ func TestHandleEventRowsQuery(t *testing.T) {
 			err := c.handleEvent(&replication.BinlogEvent{Header: &replication.EventHeader{}, Event: tt.event})
 			require.NoError(t, err)
 			require.Equal(t, []string{query}, h.queries)
+		})
+	}
+}
+
+type unparsedQueryRecorder struct {
+	DummyEventHandler
+	queries  []string
+	nextPos  mysql.Position
+	parseErr error
+	ddls     []string
+	err      error
+}
+
+func (h *unparsedQueryRecorder) OnUnparsedQuery(_ *replication.EventHeader, nextPos mysql.Position, e *replication.QueryEvent, parseErr error) error {
+	h.queries = append(h.queries, string(e.Query))
+	h.nextPos = nextPos
+	h.parseErr = parseErr
+	return h.err
+}
+
+func (h *unparsedQueryRecorder) OnDDL(_ *replication.EventHeader, _ mysql.Position, e *replication.QueryEvent) error {
+	h.ddls = append(h.ddls, string(e.Query))
+	return nil
+}
+
+func newQueryEventCanal(h EventHandler) *Canal {
+	logger := slog.New(slog.DiscardHandler)
+	return &Canal{
+		cfg:          &Config{Logger: logger},
+		master:       &masterInfo{pos: mysql.Position{Name: "mysql-bin.000001", Pos: 4}, logger: logger},
+		parser:       parser.New(),
+		eventHandler: h,
+	}
+}
+
+func queryEvent(query string, logPos uint32) *replication.BinlogEvent {
+	return &replication.BinlogEvent{
+		Header: &replication.EventHeader{LogPos: logPos},
+		Event:  &replication.QueryEvent{Schema: []byte("test"), Query: []byte(query)},
+	}
+}
+
+// The parser does not support spatial column types.
+const unparsableDDL = "ALTER TABLE t ADD COLUMN g POINT"
+
+func TestHandleEventUnparsedQuery(t *testing.T) {
+	h := &unparsedQueryRecorder{}
+	c := newQueryEventCanal(h)
+
+	err := c.handleEvent(queryEvent(unparsableDDL, 120))
+	require.NoError(t, err)
+	require.Equal(t, []string{unparsableDDL}, h.queries)
+	require.Equal(t, mysql.Position{Name: "mysql-bin.000001", Pos: 120}, h.nextPos)
+	require.Error(t, h.parseErr)
+	require.Empty(t, h.ddls)
+}
+
+func TestHandleEventUnparsedQueryError(t *testing.T) {
+	handlerErr := errors.New("handler failed")
+	h := &unparsedQueryRecorder{err: handlerErr}
+	c := newQueryEventCanal(h)
+
+	err := c.handleEvent(queryEvent(unparsableDDL, 120))
+	require.ErrorIs(t, err, handlerErr)
+}
+
+func TestHandleEventUnparsedQueryWithoutHandler(t *testing.T) {
+	c := newQueryEventCanal(&DummyEventHandler{})
+
+	err := c.handleEvent(queryEvent(unparsableDDL, 120))
+	require.NoError(t, err)
+}
+
+func TestHandleEventParsedQuerySkipsUnparsedHandler(t *testing.T) {
+	h := &unparsedQueryRecorder{}
+	c := newQueryEventCanal(h)
+	query := "ALTER TABLE t ADD COLUMN c INT"
+
+	err := c.handleEvent(queryEvent(query, 120))
+	require.NoError(t, err)
+	require.Equal(t, []string{query}, h.ddls)
+	require.Empty(t, h.queries)
+}
+
+type gtidRecorder struct {
+	DummyEventHandler
+	gtids []string
+}
+
+func (h *gtidRecorder) OnGTID(_ *replication.EventHeader, e mysql.BinlogGTIDEvent) error {
+	set, err := e.GTIDNext()
+	if err != nil {
+		return err
+	}
+	h.gtids = append(h.gtids, set.String())
+	return nil
+}
+
+func TestHandleEventGTID(t *testing.T) {
+	sid := uuid.MustParse("5aa72a7f-44a8-11ea-947f-0242ac190002")
+	tests := []struct {
+		name     string
+		event    replication.Event
+		expected string
+	}{
+		{
+			name:     "untagged",
+			event:    &replication.GTIDEvent{SID: sid[:], GNO: 5},
+			expected: "5aa72a7f-44a8-11ea-947f-0242ac190002:5",
+		},
+		{
+			name: "tagged",
+			event: &replication.GtidTaggedLogEvent{
+				GTIDEvent: replication.GTIDEvent{SID: sid[:], Tag: mysql.NewTag("t1"), GNO: 5},
+			},
+			expected: "5aa72a7f-44a8-11ea-947f-0242ac190002:t1:5",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &gtidRecorder{}
+			c := &Canal{master: &masterInfo{}, eventHandler: h}
+			err := c.handleEvent(&replication.BinlogEvent{Header: &replication.EventHeader{}, Event: tt.event})
+			require.NoError(t, err)
+			require.Equal(t, []string{tt.expected}, h.gtids)
 		})
 	}
 }
